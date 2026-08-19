@@ -39,7 +39,7 @@ expect_failure 'launcher refuses missing UART settings before pane creation' \
   "$launcher" --operator-interactive --pane-name DUT-console --port "$port" --baud 115200
 [[ ! -e $herdr_log ]] && pass 'missing inputs do not call Herdr' || fail 'missing inputs do not call Herdr'
 expect_success 'launcher creates and runs only a shell-foreground target pane' "$launcher" "${base[@]}"
-grep -Fq 'pane split --current --direction right' "$herdr_log" && grep -Fq 'pane rename w1:p9 DUT-console' "$herdr_log" && grep -Fq 'pane run w1:p9 ' "$herdr_log" && ! grep -Eq 'send-text|send-keys|pane read|pane close' "$herdr_log" && pass 'launcher uses no serial-pane input control' || fail 'launcher uses no serial-pane input control'
+grep -Fq 'pane split --current --direction right' "$herdr_log" && grep -Fq 'pane process-info --pane w1:p9' "$herdr_log" && grep -Fq 'pane rename w1:p9 DUT-console' "$herdr_log" && grep -Fq 'pane run w1:p9 ' "$herdr_log" && ! grep -Eq 'send-text|send-keys|pane read|pane close' "$herdr_log" && pass 'launcher uses correct target-pane preflight without serial-pane input control' || fail 'launcher uses correct target-pane preflight without serial-pane input control'
 
 : > "$herdr_log"
 export TIO_FAKE_HERDR_UNSAFE=1

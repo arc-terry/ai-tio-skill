@@ -59,7 +59,7 @@ layout_width=$(json_get "$layout_json" 'result.layout.area.width') || die 'layou
 if [[ $layout_width =~ ^[0-9]+$ ]] && ((layout_width >= 140)); then direction=right; else direction=down; fi
 split_json=$($herdr_bin pane split --current --direction "$direction" --cwd "$current_cwd" --no-focus) || die 'could not create operator pane'
 target_pane=$(json_get "$split_json" 'result.pane.pane_id') || die 'new pane metadata is invalid'
-process_json=$($herdr_bin pane process-info "$target_pane") || die 'could not inspect new pane process state'
+process_json=$($herdr_bin pane process-info --pane "$target_pane") || die 'could not inspect new pane process state'
 shell_foreground "$process_json" "$target_pane" || die 'new target pane is not an interactive shell; Tio was not started'
 $herdr_bin pane rename "$target_pane" "$pane_name" || die 'could not name operator pane'
 helper_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd); helper="$helper_dir/tio-operator-interactive"; [[ -x $helper ]] || die 'operator helper is not executable'
