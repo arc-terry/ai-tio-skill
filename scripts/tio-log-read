@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { printf 'tio-log-read: %s\n' "$*" >&2; exit 2; }
+
+log=''
+lines=100
+follow_seconds=0
+
+while (($#)); do
+  case "$1" in
+    --log) (($# >= 2)) || die '--log requires a value'; log=$2; shift 2 ;;
+    --lines) (($# >= 2)) || die '--lines requires a value'; lines=$2; shift 2 ;;
+    --follow-seconds) (($# >= 2)) || die '--follow-seconds requires a value'; follow_seconds=$2; shift 2 ;;
+    --help)
+      printf 'Usage: %s --log ABSOLUTE_REGULAR_LOG [--lines N] [--follow-seconds N]\n' "$0"
+      exit 0 ;;
+    *) die "unsupported argument: $1" ;;
+  esac
+done
+
+[[ -n $log ]] || die '--log is required'
+[[ $log == /* && $log != /dev && $log != /dev/* ]] || die 'log must be an absolute path outside /dev'
+[[ ! -L $log ]] || die 'log symlinks are not allowed'
+[[ $lines =~ ^[1-9][0-9]{0,4}$ ]] || die '--lines must be 1..99999'
+[[ $follow_seconds =~ ^[0-9]{1,4}$ ]] || die '--follow-seconds must be 0..9999'
+[[ -f $log ]] || die 'log must be an existing regular file'
+
+canonical_log=$(readlink -f -- "$log")
+[[ $canonical_log != /dev && $canonical_log != /dev/* && -f $canonical_log ]] || die 'unsafe log path'
+
+if ((follow_seconds == 0)); then
+  tail -n "$lines" -- "$canonical_log"
+else
+  command -v timeout >/dev/null 2>&1 || die 'timeout is required for bounded following'
+  timeout --foreground "$follow_seconds" tail -n "$lines" -F -- "$canonical_log" || {
+    status=$?
+    ((status == 124)) || exit "$status"
+  }
+fi

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+base_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+case "${1:-}" in
+  read)
+    shift
+    exec "$base_dir/tio-log-read" "$@"
+    ;;
+  write)
+    shift
+    exec "$base_dir/tio-rw-session" "$@"
+    ;;
+  --help|help|'')
+    cat <<'USAGE'
+Usage:
+  tio-agent-guard read --log ABSOLUTE_LOG [--lines N] [--follow-seconds N]
+  tio-agent-guard write --enable-read-write --port /dev/tty... --baud N \
+    --data-bits N --parity none|even|odd --stop-bits 1|2 \
+    --flow-control none|hardware|software --human-tio-stopped \
+    --session-seconds N --read-bytes N --state-dir ABSOLUTE_DIR \
+    --audit-dir ABSOLUTE_DIR --chat-confirmation-ref REF --payload-file ABSOLUTE_FILE
+
+Read-only never touches a serial device. Write mode requires one fully explicit,
+text-only, bounded session and a fresh policy-only chat confirmation reference.
+USAGE
+    ;;
+  *)
+    printf 'tio-agent-guard: choose read or write\n' >&2
+    exit 2
+    ;;
+esac

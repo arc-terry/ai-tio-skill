@@ -1,0 +1,6 @@
+interface:
+  display_name: "Tio Serial Console"
+  short_description: "Safely inspect or control a Tio console"
+  default_prompt: "Use $tio-serial-console to inspect this configured serial log safely."
+policy:
+  allow_implicit_invocation: true

@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { printf 'tio-rw-session: %s\n' "$*" >&2; exit 2; }
+audit() { printf '%s\n' "$*" >> "$audit_log"; }
+
+enabled=0
+port=''
+baud=''
+data_bits=''
+parity=''
+stop_bits=''
+flow_control=''
+human_tio_stopped=0
+session_seconds=''
+read_bytes=''
+state_dir=''
+audit_dir=''
+confirmation_ref=''
+payload_file=''
+
+while (($#)); do
+  case "$1" in
+    --enable-read-write) enabled=1; shift ;;
+    --port|--baud|--data-bits|--parity|--stop-bits|--flow-control|--session-seconds|--read-bytes|--state-dir|--audit-dir|--payload-file)
+      (($# >= 2)) || die "$1 requires a value"
+      key=${1#--}; key=${key//-/_}
+      printf -v "$key" '%s' "$2"
+      shift 2
+      ;;
+    --chat-confirmation-ref)
+      (($# >= 2)) || die '--chat-confirmation-ref requires a value'
+      confirmation_ref=$2
+      shift 2
+      ;;
+    --human-tio-stopped) human_tio_stopped=1; shift ;;
+    --help)
+      printf 'Use tio-agent-guard write --help for required arguments.\n'
+      exit 0 ;;
+    *) die "unsupported or unsafe argument: $1" ;;
+  esac
+done
+
+((enabled == 1)) || die '--enable-read-write is required'
+((human_tio_stopped == 1)) || die '--human-tio-stopped is required'
+for required in port baud data_bits parity stop_bits flow_control session_seconds read_bytes state_dir audit_dir confirmation_ref payload_file; do
+  [[ -n ${!required} ]] || die "--${required//_/-} is required"
+done
+
+[[ $baud =~ ^[1-9][0-9]{2,6}$ ]] || die 'invalid --baud'
+[[ $data_bits =~ ^[5-8]$ ]] || die 'invalid --data-bits'
+[[ $parity == none || $parity == even || $parity == odd ]] || die 'invalid --parity'
+[[ $stop_bits == 1 || $stop_bits == 2 ]] || die 'invalid --stop-bits'
+[[ $flow_control == none || $flow_control == hardware || $flow_control == software ]] || die 'invalid --flow-control'
+[[ $session_seconds =~ ^[1-9][0-9]{0,2}$ ]] || die '--session-seconds must be 1..999'
+[[ $read_bytes =~ ^[1-9][0-9]{0,5}$ && $read_bytes -le 65536 ]] || die '--read-bytes must be 1..65536'
+[[ $confirmation_ref =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}$ ]] || die 'invalid --chat-confirmation-ref'
+
+validate_dir() {
+  local dir=$1 label=$2 canonical
+  [[ $dir == /* && $dir != / && $dir != /dev && $dir != /dev/* ]] || die "$label must be an absolute path outside /dev"
+  [[ ! -L $dir ]] || die "$label must not be a symlink"
+  mkdir -p -- "$dir"
+  [[ ! -L $dir ]] || die "$label must not be a symlink"
+  canonical=$(readlink -f -- "$dir")
+  [[ $canonical != /dev && $canonical != /dev/* && -d $canonical ]] || die "unsafe $label"
+  printf '%s' "$canonical"
+}
+
+state_dir=$(validate_dir "$state_dir" '--state-dir')
+audit_dir=$(validate_dir "$audit_dir" '--audit-dir')
+
+if [[ ${TIO_AGENT_TESTING:-} == 1 ]]; then
+  test_root=${TIO_AGENT_TEST_DEVICE_ROOT:-}
+  [[ $test_root == /* && -n $test_root ]] || die 'test mode requires TIO_AGENT_TEST_DEVICE_ROOT'
+  test_root=$(readlink -f -- "$test_root")
+  [[ $port == "$test_root"/* && -f $port && ! -L $port ]] || die 'invalid test serial path'
+  canonical_port=$port
+else
+  [[ $port == /dev/tty* && ! -L $port ]] || die 'port must be a non-symlink /dev/tty* path'
+  canonical_port=$(readlink -f -- "$port")
+  [[ $canonical_port == /dev/tty* && -c $canonical_port ]] || die 'port must be a character serial device'
+fi
+
+[[ $payload_file == /* && ! -L $payload_file && -f $payload_file ]] || die 'payload must be an absolute regular non-symlink file'
+payload_file=$(readlink -f -- "$payload_file")
+[[ $payload_file != /dev && $payload_file != /dev/* ]] || die 'unsafe payload path'
+[[ -s $payload_file ]] || die 'payload must not be empty'
+payload_bytes=$(wc -c < "$payload_file")
+((payload_bytes <= 4096)) || die 'payload exceeds 4096-byte safety limit'
+if ! LC_ALL=C od -An -v -tu1 -- "$payload_file" | awk '{for (i=1;i<=NF;i++) if ($i != 10 && $i != 13 && ($i < 32 || $i > 126)) exit 1}'; then
+  die 'payload must contain printable ASCII plus CR/LF only'
+fi
+payload_sha256=$(sha256sum -- "$payload_file" | awk '{print $1}')
+confirmation_sha256=$(printf '%s' "$confirmation_ref" | sha256sum | awk '{print $1}')
+
+lock_dir="$state_dir/active.lock"
+if ! mkdir -- "$lock_dir" 2>/dev/null; then
+  die 'another guarded read-write session is active'
+fi
+capture_file=''
+child_status=1
+cleanup() {
+  local code=$?
+  [[ -n $capture_file && -e $capture_file ]] && rm -f -- "$capture_file"
+  rmdir -- "$lock_dir" 2>/dev/null || true
+  exit "$code"
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p -- "$state_dir/confirmation-refs"
+receipt="$state_dir/confirmation-refs/$confirmation_sha256"
+if ! (set -o noclobber; : > "$receipt") 2>/dev/null; then
+  die 'chat confirmation reference was already used'
+fi
+
+session_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+audit_log="$audit_dir/session-$session_id.audit"
+umask 077
+: > "$audit_log"
+audit "event=start"
+audit "timestamp_utc=$(date -u +%FT%TZ)"
+audit "session_id=$session_id"
+audit "port=$canonical_port"
+audit "uart=baud:$baud,data_bits:$data_bits,parity:$parity,stop_bits:$stop_bits,flow_control:$flow_control"
+audit "session_seconds=$session_seconds"
+audit "read_bytes_limit=$read_bytes"
+audit "payload_bytes=$payload_bytes"
+audit "payload_sha256=$payload_sha256"
+audit "chat_confirmation_sha256=$confirmation_sha256"
+audit 'human_tio_stopped_attested=true'
+
+tio_bin=${TIO_AGENT_TIO_BIN:-tio}
+if [[ $tio_bin == */* ]]; then
+  [[ -x $tio_bin ]] || die 'configured Tio executable is not executable'
+else
+  tio_bin=$(command -v -- "$tio_bin") || die 'tio executable is required'
+fi
+command -v timeout >/dev/null 2>&1 || die 'timeout is required for bounded sessions'
+
+# Capture is transient and deleted by the trap. The persisted audit never holds serial output.
+capture_file=$(mktemp "$state_dir/.tio-capture.XXXXXX")
+set +e
+timeout --foreground "$session_seconds" "$tio_bin" \
+  --baudrate "$baud" --databits "$data_bits" --parity "$parity" \
+  --stopbits "$stop_bits" --flow "$flow_control" "$canonical_port" \
+  < "$payload_file" 2>/dev/null | head -c "$read_bytes" > "$capture_file"
+pipe_status=("${PIPESTATUS[@]}")
+set -e
+child_status=${pipe_status[0]}
+captured_bytes=$(wc -c < "$capture_file")
+audit "captured_bytes=$captured_bytes"
+case "$child_status" in
+  0) audit 'result=completed' ;;
+  124) audit 'result=timed_out' ;;
+  *) audit "result=tio_exit_$child_status" ;;
+esac
+audit "timestamp_utc_end=$(date -u +%FT%TZ)"
+printf 'guarded session finished; audit=%s; result=%s\n' "$audit_log" "$child_status"
+exit "$child_status"

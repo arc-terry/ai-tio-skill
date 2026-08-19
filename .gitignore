@@ -1,0 +1,13 @@
+# Local configuration and credentials
+config/tio-agent.env
+config/*.key
+config/*.pub
+
+# Runtime state, locks, captures, and audits
+.tio-agent-state/
+.tio-agent-audit/
+*.serial.log
+*.serial-capture
+
+# Test output
+tests/.tmp/
