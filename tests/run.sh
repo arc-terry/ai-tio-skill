@@ -98,3 +98,5 @@ unset TIO_AGENT_TESTING TIO_AGENT_TEST_DEVICE_ROOT TIO_AGENT_TIO_BIN TIO_FAKE_MA
 
 printf '%s passed; %s failed\n' "$passed" "$failed"
 ((failed == 0))
+
+"$repo_dir/tests/test_operator_interactive.sh"

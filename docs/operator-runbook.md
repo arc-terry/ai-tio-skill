@@ -26,3 +26,14 @@ scripts/tio-agent-guard write --enable-read-write --port /dev/ttyUSB0 \
 ```
 
 The command does not capture raw serial output in its audit log. A site that needs retained serial traffic must arrange a separate, approved logging design without weakening this contract.
+
+## Operator-interactive Herdr pane
+
+Use this only when the user explicitly wants to operate Tio themselves. Supply a pane name, exact `/dev/serial/by-id/...` path, and all UART values. Confirm that the human Tio process is stopped and that direct opening is approved. The helper creates an unfocused sibling pane, validates that its foreground process is the shell, then runs exactly:
+
+```bash
+tio --baudrate <bps> --databits <5|6|7|8> --parity <none|odd|even|mark|space> \
+  --stopbits <1|2> --flow <hard|soft|none> <exact-/dev/serial/by-id-path>
+```
+
+The agent's only automatic terminal text is the shell command that launches Tio before the serial program starts. After launch, the human owns all serial input and exit. Do not ask Codex to send keys or text into this pane. The session's audit record is metadata-only and the direct port opening can have device-specific line-state effects.

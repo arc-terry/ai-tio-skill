@@ -4,6 +4,7 @@
 
 - **Read-only (default):** a human's `tio` process owns the UART. Codex reads a validated serial log only.
 - **Read-write:** one bounded, text-only Tio session, after the human has stopped their `tio` process and supplied every serial parameter plus a fresh confirmation reference for the exact write.
+- **Operator-interactive:** an explicitly requested, human-owned Tio UI in a new Herdr pane. Codex starts the allowlisted process but never types into its terminal.
 
 Install this repository as a skill directory named `tio-serial-console`, then invoke it normally or with `$tio-serial-console`.
 
@@ -22,6 +23,8 @@ scripts/tio-agent-guard read --log /absolute/path/to/human-tio.log --lines 100
 ```
 
 For a write, first prepare a text file and obtain a fresh chat confirmation that identifies its digest, port, UART tuple, and session bound. Then supply every required argument. See the runbook for the full command and handoff checklist.
+
+Operator-interactive mode requires a `/dev/serial/by-id/...` path and explicit values for baud rate, data bits, parity, stop bits, and flow control. It directly opens the selected port only after the operator attests that other users are stopped and approves the opening. See the runbook; do not use it to automate DUT input.
 
 ## Development
 

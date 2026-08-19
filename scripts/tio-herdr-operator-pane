@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { printf 'tio-herdr-operator-pane: %s\n' "$*" >&2; exit 2; }
+enabled=0; pane_name=''; port=''; baud=''; data_bits=''; parity=''; stop_bits=''; flow_control=''; human_tio_stopped=0; direct_open_approved=0; state_dir=''; audit_dir=''
+while (($#)); do
+  case "$1" in
+    --operator-interactive) enabled=1; shift ;;
+    --pane-name|--port|--baud|--data-bits|--parity|--stop-bits|--flow-control|--state-dir|--audit-dir)
+      (($# >= 2)) || die "$1 requires a value"; key=${1#--}; key=${key//-/_}; printf -v "$key" '%s' "$2"; shift 2 ;;
+    --human-tio-stopped) human_tio_stopped=1; shift ;;
+    --direct-open-approved) direct_open_approved=1; shift ;;
+    --help) printf 'See docs/operator-runbook.md for the required explicit inputs.\n'; exit 0 ;;
+    *) die "unsupported or unsafe argument: $1" ;;
+  esac
+done
+((enabled == 1 && human_tio_stopped == 1 && direct_open_approved == 1)) || die 'explicit operator activation and attestations are required'
+for required in pane_name port baud data_bits parity stop_bits flow_control state_dir audit_dir; do [[ -n ${!required} ]] || die "--${required//_/-} is required"; done
+[[ $pane_name =~ ^[A-Za-z0-9][A-Za-z0-9_.\ -]{0,63}$ ]] || die 'invalid --pane-name'
+[[ $port == /dev/serial/by-id/* || ${TIO_OPERATOR_TESTING:-} == 1 ]] || die 'port must be an exact /dev/serial/by-id path'
+[[ $baud =~ ^[1-9][0-9]{2,6}$ && $data_bits =~ ^[5-8]$ ]] || die 'invalid UART configuration'
+[[ $parity == none || $parity == odd || $parity == even || $parity == mark || $parity == space ]] || die 'invalid --parity'
+[[ $stop_bits == 1 || $stop_bits == 2 ]] || die 'invalid --stop-bits'
+[[ $flow_control == hard || $flow_control == soft || $flow_control == none ]] || die 'invalid --flow-control'
+[[ ${HERDR_ENV:-} == 1 ]] || die 'Herdr-managed pane required'
+
+herdr_bin=${TIO_HERDR_BIN:-herdr}
+if [[ $herdr_bin == */* ]]; then [[ -x $herdr_bin ]] || die 'configured Herdr executable is not executable'; else herdr_bin=$(command -v -- "$herdr_bin") || die 'herdr executable is required'; fi
+command -v python3 >/dev/null 2>&1 || die 'python3 is required to validate Herdr metadata'
+json_get() { printf '%s' "$1" | python3 -c 'import json,sys; from functools import reduce; print(reduce(lambda v,k:v[k], sys.argv[1].split("."), json.load(sys.stdin)))' "$2"; }
+shell_foreground() { printf '%s' "$1" | python3 -c 'import json,sys;o=json.load(sys.stdin)["result"]["process_info"];p=o.get("foreground_processes",[]);raise SystemExit(0 if o.get("pane_id")==sys.argv[1] and len(p)==1 and p[0].get("pid")==o.get("shell_pid") else 1)' "$2"; }
+
+[[ $state_dir == /* && $state_dir != / && $state_dir != /dev && $state_dir != /dev/* && ! -L $state_dir ]] || die 'unsafe --state-dir'
+if [[ ${TIO_OPERATOR_TESTING:-} == 1 ]]; then
+  byid_root=${TIO_OPERATOR_TEST_BYID_ROOT:-}; tty_root=${TIO_OPERATOR_TEST_TTY_ROOT:-}
+  [[ $byid_root == /* && $tty_root == /* ]] || die 'test mode requires test by-id and tty roots'
+  byid_root=$(readlink -f -- "$byid_root"); tty_root=$(readlink -f -- "$tty_root")
+  [[ $port == "$byid_root"/* && -L $port ]] || die 'invalid test by-id path'
+  canonical_port=$(readlink -f -- "$port")
+  [[ $canonical_port == "$tty_root"/* && -f $canonical_port ]] || die 'invalid test serial target'
+else
+  [[ -L $port ]] || die 'by-id port must be a symlink'
+  canonical_port=$(readlink -f -- "$port")
+  [[ $canonical_port == /dev/tty* && -c $canonical_port ]] || die 'by-id port must resolve to a serial character device'
+fi
+for lock_name in active.lock operator-interactive.lock; do [[ ! -e $state_dir/$lock_name ]] || die 'another guarded serial session is active'; done
+fuser_bin=${TIO_FUSER_BIN:-fuser}
+if [[ $fuser_bin == */* ]]; then [[ -x $fuser_bin ]] || die 'configured fuser executable is not executable'; else fuser_bin=$(command -v -- "$fuser_bin") || die 'fuser is required for serial-owner preflight'; fi
+set +e
+"$fuser_bin" -s "$canonical_port"
+fuser_status=$?
+set -e
+case "$fuser_status" in 0) die 'serial device is already held' ;; 1) ;; *) die 'could not determine serial-device ownership' ;; esac
+
+current_json=$($herdr_bin pane current --current) || die 'could not inspect current Herdr pane'
+current_cwd=$(json_get "$current_json" 'result.pane.cwd') || die 'current pane metadata is invalid'
+layout_json=$($herdr_bin pane layout --current) || die 'could not inspect current Herdr layout'
+layout_width=$(json_get "$layout_json" 'result.layout.area.width') || die 'layout metadata is invalid'
+if [[ $layout_width =~ ^[0-9]+$ ]] && ((layout_width >= 140)); then direction=right; else direction=down; fi
+split_json=$($herdr_bin pane split --current --direction "$direction" --cwd "$current_cwd" --no-focus) || die 'could not create operator pane'
+target_pane=$(json_get "$split_json" 'result.pane.pane_id') || die 'new pane metadata is invalid'
+process_json=$($herdr_bin pane process-info "$target_pane") || die 'could not inspect new pane process state'
+shell_foreground "$process_json" "$target_pane" || die 'new target pane is not an interactive shell; Tio was not started'
+$herdr_bin pane rename "$target_pane" "$pane_name" || die 'could not name operator pane'
+helper_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd); helper="$helper_dir/tio-operator-interactive"; [[ -x $helper ]] || die 'operator helper is not executable'
+command_string=$(printf '%q ' "$helper" --operator-interactive --pane-id "$target_pane" --pane-name "$pane_name" --port "$port" --baud "$baud" --data-bits "$data_bits" --parity "$parity" --stop-bits "$stop_bits" --flow-control "$flow_control" --human-tio-stopped --direct-open-approved --state-dir "$state_dir" --audit-dir "$audit_dir")
+$herdr_bin pane run "$target_pane" "$command_string" || die 'could not start operator Tio helper'
+printf 'operator pane=%s name=%s; human owns all terminal input and exit\n' "$target_pane" "$pane_name"

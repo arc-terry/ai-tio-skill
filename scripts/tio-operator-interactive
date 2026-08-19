@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { printf 'tio-operator-interactive: %s\n' "$*" >&2; exit 2; }
+audit() { printf '%s\n' "$*" >> "$audit_log"; }
+
+enabled=0; pane_id=''; pane_name=''; port=''; baud=''; data_bits=''; parity=''; stop_bits=''; flow_control=''; human_tio_stopped=0; direct_open_approved=0; state_dir=''; audit_dir=''
+while (($#)); do
+  case "$1" in
+    --operator-interactive) enabled=1; shift ;;
+    --pane-id|--pane-name|--port|--baud|--data-bits|--parity|--stop-bits|--flow-control|--state-dir|--audit-dir)
+      (($# >= 2)) || die "$1 requires a value"; key=${1#--}; key=${key//-/_}; printf -v "$key" '%s' "$2"; shift 2 ;;
+    --human-tio-stopped) human_tio_stopped=1; shift ;;
+    --direct-open-approved) direct_open_approved=1; shift ;;
+    --help) printf 'Launched only by tio-herdr-operator-pane.\n'; exit 0 ;;
+    *) die "unsupported or unsafe argument: $1" ;;
+  esac
+done
+
+((enabled == 1 && human_tio_stopped == 1 && direct_open_approved == 1)) || die 'explicit operator activation and attestations are required'
+for required in pane_id pane_name port baud data_bits parity stop_bits flow_control state_dir audit_dir; do [[ -n ${!required} ]] || die "--${required//_/-} is required"; done
+[[ $pane_id =~ ^[A-Za-z0-9:_-]+$ && $pane_name =~ ^[A-Za-z0-9][A-Za-z0-9_.\ -]{0,63}$ ]] || die 'invalid pane identity'
+[[ $baud =~ ^[1-9][0-9]{2,6}$ && $data_bits =~ ^[5-8]$ ]] || die 'invalid UART configuration'
+[[ $parity == none || $parity == odd || $parity == even || $parity == mark || $parity == space ]] || die 'invalid --parity'
+[[ $stop_bits == 1 || $stop_bits == 2 ]] || die 'invalid --stop-bits'
+[[ $flow_control == hard || $flow_control == soft || $flow_control == none ]] || die 'invalid --flow-control'
+
+validate_dir() {
+  local dir=$1 label=$2 canonical
+  [[ $dir == /* && $dir != / && $dir != /dev && $dir != /dev/* && ! -L $dir ]] || die "$label must be a non-symlink absolute path outside /dev"
+  mkdir -p -- "$dir"; [[ ! -L $dir ]] || die "$label must not be a symlink"
+  canonical=$(readlink -f -- "$dir")
+  [[ $canonical != /dev && $canonical != /dev/* && -d $canonical ]] || die "unsafe $label"
+  printf '%s' "$canonical"
+}
+state_dir=$(validate_dir "$state_dir" '--state-dir'); audit_dir=$(validate_dir "$audit_dir" '--audit-dir')
+
+if [[ ${TIO_OPERATOR_TESTING:-} == 1 ]]; then
+  byid_root=${TIO_OPERATOR_TEST_BYID_ROOT:-}; tty_root=${TIO_OPERATOR_TEST_TTY_ROOT:-}
+  [[ $byid_root == /* && $tty_root == /* ]] || die 'test mode requires test by-id and tty roots'
+  byid_root=$(readlink -f -- "$byid_root"); tty_root=$(readlink -f -- "$tty_root")
+  [[ $port == "$byid_root"/* && -L $port ]] || die 'invalid test by-id path'
+  canonical_port=$(readlink -f -- "$port")
+  [[ $canonical_port == "$tty_root"/* && -f $canonical_port ]] || die 'invalid test serial target'
+else
+  [[ $port == /dev/serial/by-id/* && -L $port ]] || die 'port must be an exact /dev/serial/by-id symlink'
+  canonical_port=$(readlink -f -- "$port")
+  [[ $canonical_port == /dev/tty* && -c $canonical_port ]] || die 'by-id path must resolve to a serial character device'
+fi
+for lock_name in active.lock operator-interactive.lock; do [[ ! -e $state_dir/$lock_name ]] || die 'another guarded serial session is active'; done
+lock_dir="$state_dir/operator-interactive.lock"; mkdir -- "$lock_dir" 2>/dev/null || die 'another guarded serial session is active'
+
+audit_log=''
+cleanup() { local code=$?; [[ -n $audit_log ]] && audit "timestamp_utc_end=$(date -u +%FT%TZ)" && audit "result=exit_$code"; rmdir -- "$lock_dir" 2>/dev/null || true; exit "$code"; }
+trap cleanup EXIT INT TERM
+tio_bin=${TIO_OPERATOR_TIO_BIN:-tio}
+if [[ $tio_bin == */* ]]; then [[ -x $tio_bin ]] || die 'configured Tio executable is not executable'; else tio_bin=$(command -v -- "$tio_bin") || die 'tio executable is required'; fi
+session_id="operator-$(date -u +%Y%m%dT%H%M%SZ)-$$"; audit_log="$audit_dir/$session_id.audit"; umask 077; : > "$audit_log"
+audit 'event=operator_interactive_start'; audit "timestamp_utc=$(date -u +%FT%TZ)"; audit "pane_id=$pane_id"; audit "pane_name=$pane_name"; audit "requested_port=$port"; audit "resolved_port=$canonical_port"; audit "uart=baud:$baud,data_bits:$data_bits,parity:$parity,stop_bits:$stop_bits,flow_control:$flow_control"; audit 'human_tio_stopped_attested=true'; audit 'direct_open_approved=true'
+printf 'Operator-owned Tio session in pane %s. Codex must not send input to this terminal.\n' "$pane_name"
+set +e
+"$tio_bin" --baudrate "$baud" --databits "$data_bits" --parity "$parity" --stopbits "$stop_bits" --flow "$flow_control" "$canonical_port"
+tio_status=$?
+set -e
+exit "$tio_status"
